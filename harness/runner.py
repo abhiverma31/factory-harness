@@ -20,6 +20,50 @@ ASSESSMENT_PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "requ
 WORKSPACE_ROOT = Path("/tmp/factory-harness")
 
 
+def run_langgraph_prd(payload):
+    """
+    Run the LangGraph PRD generation workflow.
+    """
+    from harness.agent.graph import graph
+    
+    config = {"configurable": {"thread_id": payload["jobId"]}}
+    
+    # Get answers from payload (passed via ANSWERS env var)
+    answers = payload.get("answers")
+    
+    if answers:
+        # Resuming: inject answers into state and continue
+        graph.update_state(config, {"answers": answers})
+        result = graph.invoke(None, config)
+    else:
+        # First run: start fresh
+        initial_state = {
+            "workflow_id": payload["workflowId"],
+            "requirement": f"{payload['title']}\n\n{payload['description']}"
+        }
+        result = graph.invoke(initial_state, config)
+    
+    # Check if paused for questions
+    questions = result.get("questions", [])
+    answers = result.get("answers", {})
+    unanswered = [q for q in questions if q not in answers]
+    
+    if unanswered:
+        report_event(
+            payload,
+            "NEEDS_CLARIFICATION",
+            "PRD workflow needs clarification.",
+            {"questions": unanswered}
+        )
+    else:
+        report_event(
+            payload,
+            "HARNESS_COMPLETED",
+            "PRD workflow completed.",
+            {"output": result.get("output", "")}
+        )
+
+
 def main():
     missing = [name for name in REQUIRED_ENV if not os.environ.get(name)]
     if missing:
@@ -45,7 +89,21 @@ def main():
         "changeMode": os.environ.get("CHANGE_MODE", "placeholder"),
         "startedAt": utc_now(),
     }
+    
+    # Parse answers from env if present (for resuming LangGraph workflows)
+    answers_json = os.environ.get("ANSWERS")
+    if answers_json:
+        try:
+            payload["answers"] = json.loads(answers_json)
+        except json.JSONDecodeError:
+            pass
+    
     report_event(payload, "HARNESS_STARTED", "Harness started running.")
+
+    # === ADD ROUTING HERE ===
+    if payload["workflowId"] == "prd-generation":
+        run_langgraph_prd(payload)
+        return
 
     try:
         hydrate_job_context(payload)
